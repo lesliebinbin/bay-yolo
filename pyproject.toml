@@ -23,6 +23,7 @@ requires-python = ">=3.12"
 authors = [{ name = "Your Name" }]
 dependencies = [
     "clip",
+    "cvat-sdk~=2.83.0",
     "einops>=0.8.2",
     "gradio>=6.31.0",
     "lap>=0.5.12",
@@ -37,6 +38,8 @@ url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
 
 [project.scripts]
+auto_annotate = "cli.auto_annotate:main"
+post_process_cvat = "cli.post_process_cvat:main"
 c_yoloe = "cli.yoloe:main"
 c_yolo_pose = "cli.yolo_pose:main"
 c_yolo_keypoints_extract = "cli.yolo_keypoints_extract:main"

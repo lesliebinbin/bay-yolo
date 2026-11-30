@@ -817,6 +817,23 @@ nvtx = [
 ]
 
 [[package]]
+name = "cvat-sdk"
+version = "2.83.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "attrs" },
+    { name = "packaging" },
+    { name = "pillow" },
+    { name = "platformdirs" },
+    { name = "tqdm" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/bf/65/60a69a3a5675350f4ad27185a96e6d0408b7f6b891349b83cefafd46cb63/cvat_sdk-2.83.0.tar.gz", hash = "sha256:24fe688cedb69efb66b0e7e0a5f8c6c3269baba036274113a3b95892b57cf575", size = 307268, upload-time = "2026-11-12T09:21:35.108Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/57/76/493da2483ebd0791496838a369474443874245060accc643cb715259d2a1/cvat_sdk-2.83.0-py3-none-any.whl", hash = "sha256:18fefd8f91218499364863884d5faf0aff2b6720772d2b9ed1425441e496bb46", size = 1025859, upload-time = "2026-11-12T09:21:32.24Z" },
+]
+
+[[package]]
 name = "cycler"
 version = "0.12.1"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -2015,6 +2032,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "clip" },
+    { name = "cvat-sdk" },
     { name = "einops" },
     { name = "gradio" },
     { name = "lap" },
@@ -2037,6 +2055,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "clip", git = "https://github.com/ultralytics/CLIP.git?rev=7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40" },
+    { name = "cvat-sdk", specifier = "~=2.83.0" },
     { name = "einops", specifier = ">=0.8.2" },
     { name = "gradio", specifier = ">=6.31.0" },
     { name = "lap", specifier = ">=0.5.12" },

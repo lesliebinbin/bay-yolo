@@ -92,6 +92,36 @@ left/right hand crops, and padded person views on one playback timeline.
 People are ordered left-to-right per frame; tiles are not persistent identities.
 Use =--model /path/to/yolo26s-pose.pt= for local pose weights.
 
+* CVAT auto-annotation
+
+Set =CVAT_ACCESS_TOKEN= for your CVAT account. The default server is
+=http://localhost:8080= (override with =--url= or =CVAT_URL=).
+
+#+begin_src shell
+uv run auto_annotate --model direct_angle.pt --tasks 4,5,6 --device 0 --check-only
+uv run auto_annotate --model direct_angle.pt --tasks 4,5,6 --device 0
+#+end_src
+
+The command checks every task before uploading: a 2D detection checkpoint,
+matching class names (case-sensitive, independent of ID order), compatible
+rectangle labels, and a trial prediction on one frame per task. It appends
+editable rectangles with model confidence and =source=auto=. If a class already
+has a shape or active track on a frame, the entire class is skipped on that
+frame: reruns do not duplicate boxes or overwrite manual edits. An empty
+prediction is valid. Adjust =--conf= (default 0.25) or =--imgsz= (default 960)
+as needed. The SDK reads images directly from CVAT; no Nuclio setup is needed.
+
+* Prepare a CVAT dataset for Ultralytics
+
+#+begin_src shell
+uv run post_process_cvat -d unzip_and_side
+uv run yolo detect train data=unzip_and_side/data_ultralytics.yml model=yolo26s.pt
+#+end_src
+
+The command writes =data_ultralytics.yml= next to the exported =data.yaml=.
+It preserves class names and combines equivalent image folders (e.g. =Validation=
+and =val=) into one split without copying images or using the exported path lists.
+
 * Check
 
 #+begin_src shell
