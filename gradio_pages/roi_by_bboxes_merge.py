@@ -20,6 +20,8 @@ from ultralytics import YOLO
 import torch
 from huggingface_inferences.mage_vl import MageVL, parse_gpu_ids
 from utils.time_span import TimeSpan
+from utils.image_captioning import DEFAULT_CAPTION_REGION, stamp_caption
+from utils.roi import parse_yolo_roi
 
 
 WEIGHTS = Path(__file__).resolve().parents[1] / 'direct_and_side.pt'
@@ -27,6 +29,7 @@ COMPONENTS = {'spray', 'discharge_coupling'}
 PANE_W, PANE_H = 640, 480
 SHOW = 'Show merged ROI'
 BROADCAST = 'Broadcast ROI details'
+CAPTION = 'ROI Details Captioning'
 
 
 _mage = None
@@ -59,6 +62,7 @@ def fit_pane(pane, image):
     x, y = (pw - dw) // 2, (ph - dh) // 2
     pane[y:y+dh, x:x+dw] = cv2.resize(image, (dw, dh), interpolation=(
         cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR))
+    return pane[y:y+dh, x:x+dw]
 
 
 @lru_cache(maxsize=1)
@@ -111,7 +115,7 @@ def video_properties(path):
         cap.release()
 
 
-def render_interval(path, rate, confidence, span, destination, progress, *, roi_only=False):
+def render_interval(path, rate, confidence, span, destination, progress, *, roi_only=False, on_roi_sample=None):
     cap = cv2.VideoCapture(str(path))
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -146,8 +150,10 @@ def render_interval(path, rate, confidence, span, destination, progress, *, roi_
                     crop, original, _ = inspect_frame(frame, confidence, annotate=not roi_only)
                     if crop is None:
                         misses += 1
-                    fit_pane(canvas[:, :PANE_W], crop)
-                    if roi_only:
+                    fitted = fit_pane(canvas[:, :PANE_W], crop)
+                    if on_roi_sample is not None:
+                        on_roi_sample(count, fitted)
+                    elif roi_only:
                         samples.append((idx / fps, crop is not None))
                     else:
                         fit_pane(canvas[:, PANE_W:], original)
@@ -198,7 +204,7 @@ def build_app():
             start = gr.Textbox(value='00:00:00', label='Video start (HH:MM:SS)')
             duration = gr.Textbox(value='00:00:10', label='Video duration (HH:MM:SS; zero = to end)',
                                    info='Time controls are ignored for images.')
-        mode = gr.Radio([SHOW, BROADCAST], value=SHOW, label='Mode')
+        mode = gr.Radio([SHOW, BROADCAST, CAPTION], value=SHOW, label='Mode')
         with gr.Group(visible=False) as broadcast_options:
             prompt = gr.Textbox(label='Prompt for each window', lines=2,
                                 value='Describe the visible actions of any engineers. If no action can be determined, say so.')
@@ -208,7 +214,11 @@ def build_app():
                 window = gr.Number(label='Frames per window', value=4, minimum=1, precision=0)
                 stride = gr.Number(label='Stride (sampled frames)', value=2, minimum=1, precision=0)
             gr.Markdown('Only full windows are processed. Timestamps refer to the first and last samples in the original video.')
-        mode.change(lambda choice: gr.update(visible=choice == BROADCAST), mode, broadcast_options, queue=False)
+            caption_box = gr.Textbox(label='Caption region (x_center y_center width height)',
+                                     value=DEFAULT_CAPTION_REGION, visible=False,
+                                     info='Relative to the merged ROI. Text appears only on the last sample of each valid window.')
+        mode.change(lambda choice: (gr.update(visible=choice != SHOW), gr.update(visible=choice == CAPTION)),
+                    mode, [broadcast_options, caption_box], queue=False)
         run = gr.Button('Execute', variant='primary')
         status = gr.Markdown('Ready. Select a source and click **Execute**.', min_height=80)
         with gr.Row():
@@ -223,13 +233,16 @@ def build_app():
             with gr.Column(scale=1):
                 transcript = gr.Textbox(label='Broadcast transcript', lines=15, max_lines=15, interactive=False, visible=False)
 
-        def analyze(path, target, start, duration, confidence, choice, prompt, tokens, window, stride, gpu_field, progress=gr.Progress()):
+        def analyze(path, target, start, duration, confidence, choice, prompt, tokens, window, stride, gpu_field, caption_box, progress=gr.Progress()):
             if not path:
                 raise gr.Error('Upload an image or video first.')
             broadcast = choice == BROADCAST
-            if broadcast:
+            captioning = choice == CAPTION
+            if broadcast or captioning:
                 try:
                     gpus = parse_gpu_ids(gpu_field)
+                    if captioning:
+                        region = parse_yolo_roi(caption_box)
                 except ValueError as exc:
                     raise gr.Error(str(exc)) from exc
                 if max(gpus) >= torch.cuda.device_count():
@@ -246,25 +259,56 @@ def build_app():
                 frame = cv2.imread(str(path))
                 if frame is None:
                     raise gr.Error('Could not decode the image.')
-                crop, original, message = inspect_frame(frame, confidence, annotate=not broadcast)
+                crop, original, message = inspect_frame(frame, confidence, annotate=choice == SHOW)
                 rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if crop is not None else np.zeros_like(frame)
-                if broadcast:
+                if captioning:
+                    if crop is not None:
+                        clean = Image.fromarray(rgb)
+                        answer = narrator(gpus, progress).ask_image(prompt, clean, max_new_tokens=tokens)
+                        rgb = np.asarray(stamp_caption(clean, answer, region))
+                    yield gr.update(value=rgb, visible=True, label='Captioned merged ROI'), hide, hide, hide, hide, hide, message
+                elif broadcast:
                     yield hide, hide, hide, hide, show(rgb), show(''), 'Inspecting ROI…'
                     answer = narrator(gpus, progress).ask_image(prompt, Image.fromarray(rgb), max_new_tokens=tokens) if crop is not None else message
                     yield (gr.skip(),)*5 + (show(answer), message)
                 else:
-                    yield show(rgb), show(cv2.cvtColor(original, cv2.COLOR_BGR2RGB)), hide, hide, hide, hide, message
+                    yield gr.update(value=rgb, visible=True, label='Merged ROI'), show(cv2.cvtColor(original, cv2.COLOR_BGR2RGB)), hide, hide, hide, hide, message
                 return
             try:
                 span = TimeSpan(TimeSpan.parse_hms(start.strip()), TimeSpan.parse_hms(duration.strip()) or None)
             except argparse.ArgumentTypeError as exc:
                 raise gr.Error(str(exc)) from exc
             with tempfile.TemporaryDirectory() as tmp:
+                if captioning:
+                    dest = Path(tmp) / 'captioned-roi.mp4'
+                    clean_frames = deque(maxlen=window)
+                    stamped = 0
+
+                    def caption_sample(i, fitted):
+                        nonlocal stamped
+                        # RGB conversion owns its pixels, so drawing on the output pane
+                        # cannot alter an earlier sample in the next overlapping window.
+                        clean = Image.fromarray(cv2.cvtColor(fitted, cv2.COLOR_BGR2RGB)) if fitted is not None else None
+                        clean_frames.append(clean)
+                        first = i + 1 - window
+                        if first < 0 or first % stride or any(f is None for f in clean_frames):
+                            return
+                        runner = narrator(gpus, progress)
+                        progress(None, desc=f'Captioning samples {first}–{i}…')
+                        answer = runner.ask_frames(prompt, list(clean_frames), max_new_tokens=tokens)
+                        fitted[:] = cv2.cvtColor(np.asarray(stamp_caption(clean, answer, region)), cv2.COLOR_RGB2BGR)
+                        stamped += 1
+
+                    message, _ = render_interval(path, target, confidence, span, dest, progress,
+                                                 roi_only=True, on_roi_sample=caption_sample)
+                    clip = video.move_resource_to_block_cache(str(dest))
+                    yield hide, hide, gr.update(value=clip, visible=True, label='Captioned merged ROI'), hide, hide, hide, f'{message} Captioned {stamped} frames.'
+                    return
                 dest = Path(tmp) / 'merged-roi.mp4'
                 message, samples = render_interval(path,target,confidence,span,dest,progress,roi_only=broadcast)
                 clip = (roi_clip if broadcast else video).move_resource_to_block_cache(str(dest))
                 if not broadcast:
-                    yield hide, hide, show(clip), hide, hide, hide, message
+                    yield hide, hide, gr.update(value=clip, visible=True, label='Left: merged ROI | Right: labelled source'), hide, hide, hide, message
                     return
                 total = max(0, 1 + (len(samples) - window) // stride)
                 yield hide, hide, hide, show(clip), hide, show(''), message
@@ -285,7 +329,7 @@ def build_app():
                 if not total:
                     yield (gr.skip(),)*5 + (show('No full window. Increase duration or reduce frames per window.'), message)
 
-        run.click(analyze, [source,target,start,duration,conf,mode,prompt,tokens,window,stride,gpu_field],
+        run.click(analyze, [source,target,start,duration,conf,mode,prompt,tokens,window,stride,gpu_field,caption_box],
                   [image,original_image,video,roi_clip,roi_image,transcript,status],
                   show_progress='full', show_progress_on=status, concurrency_limit=1)
     return app

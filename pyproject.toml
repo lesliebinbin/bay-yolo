@@ -7,6 +7,7 @@ packages = [
     "src/my_python_project",
     "src/cli",
     "src/huggingface_inferences",
+    "src/finetuning",
     "src/config",
     "src/dataset",
     "src/models",
