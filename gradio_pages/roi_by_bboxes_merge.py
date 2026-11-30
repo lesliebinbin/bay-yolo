@@ -4,22 +4,47 @@ Run: uv run python gradio_pages/roi_by_bboxes_merge.py
 """
 
 import argparse
+import gc
 import math
 import subprocess
 import tempfile
+from collections import deque
 from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import gradio as gr
 import numpy as np
+from PIL import Image
 from ultralytics import YOLO
+import torch
+from huggingface_inferences.mage_vl import MageVL, parse_gpu_ids
 from utils.time_span import TimeSpan
 
 
 WEIGHTS = Path(__file__).resolve().parents[1] / 'direct_and_side.pt'
 COMPONENTS = {'spray', 'discharge_coupling'}
 PANE_W, PANE_H = 640, 480
+SHOW = 'Show merged ROI'
+BROADCAST = 'Broadcast ROI details'
+
+
+_mage = None
+_mage_gpus = None
+
+
+def narrator(gpus, progress):
+    # Execute is serialized. Release the previous placement before loading another.
+    global _mage, _mage_gpus
+    if _mage is None or _mage_gpus != gpus:
+        progress(0, desc=f'Loading Mage on GPU {",".join(map(str, gpus))}…')
+        if _mage is not None:
+            _mage = _mage_gpus = None
+            gc.collect()
+            torch.cuda.empty_cache()
+        _mage = MageVL(gpus=gpus)
+        _mage_gpus = gpus
+    return _mage
 
 
 def fit_pane(pane, image):
@@ -44,10 +69,10 @@ def detector():
     return model
 
 
-def inspect_frame(frame, confidence):
+def inspect_frame(frame, confidence, *, annotate=True):
     model = detector()
     result = model.predict(frame, conf=confidence, imgsz=640, verbose=False)[0]
-    original = result.plot(img=frame.copy(), masks=False)
+    original = result.plot(img=frame.copy(), masks=False) if annotate else None
     chosen = []
     height, width = frame.shape[:2]
     for box in result.boxes:
@@ -66,7 +91,8 @@ def inspect_frame(frame, confidence):
     a, b = boxes['truck_front'], boxes[component]
     x, y = min(a[0], b[0]), min(a[1], b[1])
     X, Y = max(a[2], b[2]), max(a[3], b[3])
-    cv2.rectangle(original, (x,y), (X-1,Y-1), (255,255,255), 2)
+    if original is not None:
+        cv2.rectangle(original, (x,y), (X-1,Y-1), (255,255,255), 2)
     return frame[y:Y, x:X], original, f'truck_front + {component}: ROI ({x}, {y}) to ({X}, {Y}).'
 
 
@@ -85,7 +111,7 @@ def video_properties(path):
         cap.release()
 
 
-def render_interval(path, rate, confidence, span, destination, progress):
+def render_interval(path, rate, confidence, span, destination, progress, *, roi_only=False):
     cap = cv2.VideoCapture(str(path))
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -103,9 +129,11 @@ def render_interval(path, rate, confidence, span, destination, progress):
             stop = end if stop is None else min(end, stop)
         if first and not cap.set(cv2.CAP_PROP_POS_FRAMES, first):
             raise gr.Error('Could not seek to the start time.')
-        canvas = np.zeros((PANE_H, 2 * PANE_W, 3), dtype=np.uint8)
+        width = PANE_W if roi_only else 2 * PANE_W
+        canvas = np.zeros((PANE_H, width, 3), dtype=np.uint8)
+        samples = []  # source timestamp and ROI validity, not full-resolution frames
         cmd = ['ffmpeg','-nostdin','-v','error','-y','-f','rawvideo','-pix_fmt','bgr24',
-               '-s',f'{2*PANE_W}x{PANE_H}','-r',str(rate),'-i','pipe:0','-an','-c:v','libx264',
+               '-s',f'{width}x{PANE_H}','-r',str(rate),'-i','pipe:0','-an','-c:v','libx264',
                '-preset','veryfast','-pix_fmt','yuv420p','-movflags','+faststart',str(destination)]
         idx = sample = first
         count = misses = 0
@@ -115,11 +143,14 @@ def render_interval(path, rate, confidence, span, destination, progress):
                     ok, frame = cap.retrieve()
                     if not ok:
                         raise gr.Error('Could not decode a selected video frame.')
-                    crop, original, _ = inspect_frame(frame, confidence)
+                    crop, original, _ = inspect_frame(frame, confidence, annotate=not roi_only)
                     if crop is None:
                         misses += 1
                     fit_pane(canvas[:, :PANE_W], crop)
-                    fit_pane(canvas[:, PANE_W:], original)
+                    if roi_only:
+                        samples.append((idx / fps, crop is not None))
+                    else:
+                        fit_pane(canvas[:, PANE_W:], original)
                     encoder.stdin.write(memoryview(canvas))
                     count += 1
                     sample = first + math.floor(count * fps / rate + 1e-9)
@@ -128,7 +159,26 @@ def render_interval(path, rate, confidence, span, destination, progress):
                 idx += 1
         if not count or encoder.returncode:
             raise gr.Error('Could not render this interval.')
-        return f'{count} samples at {rate:g} FPS; {misses} without a unique anchor pair.'
+        return f'{count} samples at {rate:g} FPS; {misses} without a unique anchor pair.', samples
+    finally:
+        cap.release()
+
+
+def broadcast_windows(clip, samples, window, stride):
+    """Read the ROI-only preview once; keep at most one window of RGB frames."""
+    cap = cv2.VideoCapture(str(clip))
+    frames = deque(maxlen=window)
+    try:
+        for i, (_, valid) in enumerate(samples):
+            ok, frame = cap.read()
+            if not ok:
+                raise gr.Error(f'Could not decode merged ROI sample {i}.')
+            frames.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)) if valid else None)
+            first = i + 1 - window
+            if first < 0 or first % stride:
+                continue
+            prefix = f'[{TimeSpan.format_hms(samples[first][0])} – {TimeSpan.format_hms(samples[i][0])}] frames {first}–{i}'
+            yield prefix, None if any(f is None for f in frames) else list(frames)
     finally:
         cap.release()
 
@@ -148,39 +198,95 @@ def build_app():
             start = gr.Textbox(value='00:00:00', label='Video start (HH:MM:SS)')
             duration = gr.Textbox(value='00:00:10', label='Video duration (HH:MM:SS; zero = to end)',
                                    info='Time controls are ignored for images.')
-        run = gr.Button('Show merged ROI', variant='primary')
-        status = gr.Markdown('Ready. Select a source and click **Show merged ROI**.', min_height=80)
+        mode = gr.Radio([SHOW, BROADCAST], value=SHOW, label='Mode')
+        with gr.Group(visible=False) as broadcast_options:
+            prompt = gr.Textbox(label='Prompt for each window', lines=2,
+                                value='Describe the visible actions of any engineers. If no action can be determined, say so.')
+            with gr.Row():
+                gpu_field = gr.Textbox(label='Mage GPUs', value='0', info='Visible CUDA indices, e.g. 0, 1, or 0,1.')
+                tokens = gr.Number(label='Max new tokens', value=48, minimum=1, precision=0)
+                window = gr.Number(label='Frames per window', value=4, minimum=1, precision=0)
+                stride = gr.Number(label='Stride (sampled frames)', value=2, minimum=1, precision=0)
+            gr.Markdown('Only full windows are processed. Timestamps refer to the first and last samples in the original video.')
+        mode.change(lambda choice: gr.update(visible=choice == BROADCAST), mode, broadcast_options, queue=False)
+        run = gr.Button('Execute', variant='primary')
+        status = gr.Markdown('Ready. Select a source and click **Execute**.', min_height=80)
         with gr.Row():
             image = gr.Image(label='Merged ROI', scale=1, height=360, interactive=False, format='png', visible=False)
             original_image = gr.Image(label='Original frame with bounding boxes', scale=1, height=360,
                                       interactive=False, visible=False, format='png')
         video = gr.Video(label='Left: merged ROI   |   Right: labelled source', interactive=False, visible=False)
+        with gr.Row():
+            with gr.Column(scale=1):
+                roi_clip = gr.Video(label='Clean merged ROI', visible=False, interactive=False, height=360)
+                roi_image = gr.Image(label='Clean merged ROI', visible=False, interactive=False, height=360)
+            with gr.Column(scale=1):
+                transcript = gr.Textbox(label='Broadcast transcript', lines=15, max_lines=15, interactive=False, visible=False)
 
-        def analyze(path, target, start, duration, confidence, progress=gr.Progress()):
+        def analyze(path, target, start, duration, confidence, choice, prompt, tokens, window, stride, gpu_field, progress=gr.Progress()):
             if not path:
                 raise gr.Error('Upload an image or video first.')
+            broadcast = choice == BROADCAST
+            if broadcast:
+                try:
+                    gpus = parse_gpu_ids(gpu_field)
+                except ValueError as exc:
+                    raise gr.Error(str(exc)) from exc
+                if max(gpus) >= torch.cuda.device_count():
+                    raise gr.Error(f'Requested Mage GPU unavailable. Visible GPU count: {torch.cuda.device_count()}.')
+                if not prompt.strip() or any(v is None or v < 1 or int(v) != v for v in (tokens,window,stride)):
+                    raise gr.Error('Enter a prompt and positive whole numbers for tokens, frames, and stride.')
+                tokens, window, stride = map(int, (tokens, window, stride))
+            hide = gr.update(value=None, visible=False)
+            def show(value):
+                return gr.update(value=value, visible=True)
+            yield hide, hide, hide, hide, hide, show('') if broadcast else hide, 'Preparing input…'
             progress(0, desc='Preparing detector and source…')
             if cv2.haveImageReader(str(path)):
                 frame = cv2.imread(str(path))
                 if frame is None:
                     raise gr.Error('Could not decode the image.')
-                crop, original, message = inspect_frame(frame, confidence)
+                crop, original, message = inspect_frame(frame, confidence, annotate=not broadcast)
                 rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if crop is not None else np.zeros_like(frame)
-                return (gr.update(value=rgb,visible=True),
-                        gr.update(value=cv2.cvtColor(original, cv2.COLOR_BGR2RGB),visible=True),
-                        gr.update(value=None,visible=False), message)
+                if broadcast:
+                    yield hide, hide, hide, hide, show(rgb), show(''), 'Inspecting ROI…'
+                    answer = narrator(gpus, progress).ask_image(prompt, Image.fromarray(rgb), max_new_tokens=tokens) if crop is not None else message
+                    yield (gr.skip(),)*5 + (show(answer), message)
+                else:
+                    yield show(rgb), show(cv2.cvtColor(original, cv2.COLOR_BGR2RGB)), hide, hide, hide, hide, message
+                return
             try:
                 span = TimeSpan(TimeSpan.parse_hms(start.strip()), TimeSpan.parse_hms(duration.strip()) or None)
             except argparse.ArgumentTypeError as exc:
                 raise gr.Error(str(exc)) from exc
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / 'merged-roi.mp4'
-                message = render_interval(path,target,confidence,span,dest,progress)
-                progress(1, desc='Preparing playback…')
-                clip = video.move_resource_to_block_cache(str(dest))
-            return gr.update(value=None,visible=False), gr.update(value=None,visible=False), gr.update(value=clip,visible=True), message
+                message, samples = render_interval(path,target,confidence,span,dest,progress,roi_only=broadcast)
+                clip = (roi_clip if broadcast else video).move_resource_to_block_cache(str(dest))
+                if not broadcast:
+                    yield hide, hide, show(clip), hide, hide, hide, message
+                    return
+                total = max(0, 1 + (len(samples) - window) // stride)
+                yield hide, hide, hide, show(clip), hide, show(''), message
+                entries = []
+                progress(0, desc=f'Analyzing {total} windows…')
+                for prefix, frames in broadcast_windows(dest, samples, window, stride):
+                    if frames is None:
+                        answer = 'Skipped: missing merged ROI in this window.'
+                    else:
+                        runner = narrator(gpus, progress)
+                        stage = f'Analyzing window {len(entries)+1} of {total} on GPU {gpu_field}…'
+                        yield (gr.skip(),)*6 + (stage,)
+                        progress(len(entries)/total, desc=stage)
+                        answer = runner.ask_frames(prompt, frames, max_new_tokens=tokens)
+                    entries.append(f'{prefix}\n{answer}')
+                    progress(len(entries)/total, desc=f'Window {len(entries)} of {total}')
+                    yield (gr.skip(),)*5 + (show('\n\n'.join(entries)), f'{message} Windows: {len(entries)}/{total}.')
+                if not total:
+                    yield (gr.skip(),)*5 + (show('No full window. Increase duration or reduce frames per window.'), message)
 
-        run.click(analyze, [source,target,start,duration,conf], [image,original_image,video,status],
+        run.click(analyze, [source,target,start,duration,conf,mode,prompt,tokens,window,stride,gpu_field],
+                  [image,original_image,video,roi_clip,roi_image,transcript,status],
                   show_progress='full', show_progress_on=status, concurrency_limit=1)
     return app
 

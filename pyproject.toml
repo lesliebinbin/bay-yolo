@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 packages = [
     "src/my_python_project",
     "src/cli",
+    "src/huggingface_inferences",
     "src/config",
     "src/dataset",
     "src/models",
@@ -22,14 +23,19 @@ readme = { file = "README.org", content-type = "text/plain" }
 requires-python = ">=3.12"
 authors = [{ name = "Your Name" }]
 dependencies = [
+    "accelerate>=1.0",
     "clip",
     "cvat-sdk~=2.83.0",
+    "decord==0.6.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
     "einops>=0.8.2",
     "gradio>=6.31.0",
+    "huggingface-hub",
     "lap>=0.5.12",
     "lightning[extra]>=2.6.6",
     "peft>=0.21.2",
-    "transformers>=4.53",
+    "pillow>=10",
+    "torch>=2.9",
+    "transformers>=5.7,<6",
     "ultralytics>=8.4.210",
 ]
 
@@ -38,6 +44,7 @@ url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
 
 [project.scripts]
+mage_vl_inference = "cli.mage_vl_inference:main"
 auto_annotate = "cli.auto_annotate:main"
 post_process_cvat = "cli.post_process_cvat:main"
 c_yoloe = "cli.yoloe:main"

@@ -14,3 +14,7 @@ run = "uv run pytest"
 [tasks.check]
 description = "Run project checks"
 depends = ["test"]
+
+[tasks."mage:vl_inference"]
+description = "Ask Mage-VL a question about a local image or video"
+run = "uv run mage_vl_inference"

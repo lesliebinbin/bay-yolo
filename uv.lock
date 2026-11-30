@@ -868,6 +868,17 @@ wheels = [
 ]
 
 [[package]]
+name = "decord"
+version = "0.6.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/11/79/936af42edf90a7bd4e41a6cac89c913d4b47fa48a26b042d5129a9242ee3/decord-0.6.0-py3-none-manylinux2010_x86_64.whl", hash = "sha256:51997f20be8958e23b7c4061ba45d0efcd86bffd5fe81c695d0befee0d442976", size = 13602299, upload-time = "2021-06-14T21:30:55.486Z" },
+]
+
+[[package]]
 name = "docstring-parser"
 version = "0.18.0"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -2031,13 +2042,18 @@ name = "my-python-project"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "accelerate" },
     { name = "clip" },
     { name = "cvat-sdk" },
+    { name = "decord", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "einops" },
     { name = "gradio" },
+    { name = "huggingface-hub" },
     { name = "lap" },
     { name = "lightning", extra = ["extra"] },
     { name = "peft" },
+    { name = "pillow" },
+    { name = "torch" },
     { name = "transformers" },
     { name = "ultralytics" },
 ]
@@ -2054,14 +2070,19 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "accelerate", specifier = ">=1.0" },
     { name = "clip", git = "https://github.com/ultralytics/CLIP.git?rev=7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40" },
     { name = "cvat-sdk", specifier = "~=2.83.0" },
+    { name = "decord", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==0.6.0" },
     { name = "einops", specifier = ">=0.8.2" },
     { name = "gradio", specifier = ">=6.31.0" },
+    { name = "huggingface-hub" },
     { name = "lap", specifier = ">=0.5.12" },
     { name = "lightning", extras = ["extra"], specifier = ">=2.6.6" },
     { name = "peft", specifier = ">=0.21.2" },
-    { name = "transformers", specifier = ">=4.53" },
+    { name = "pillow", specifier = ">=10" },
+    { name = "torch", specifier = ">=2.9" },
+    { name = "transformers", specifier = ">=5.7,<6" },
     { name = "ultralytics", specifier = ">=8.4.210" },
 ]
 
