@@ -115,7 +115,37 @@ def video_properties(path):
         cap.release()
 
 
-def render_interval(path, rate, confidence, span, destination, progress, *, roi_only=False, on_roi_sample=None):
+def caption_windows(samples, window, stride, describe, region):
+    """Delay output one window so the newest valid caption starts on its first sample."""
+    pending = deque()
+    answer = ''
+    start = end = 0
+    fade_frames = min(stride, (window + 1) // 2)
+
+    def pop_frame(index):
+        clean = pending.popleft()
+        if clean is None or not answer or not start <= index < end:
+            return clean
+        opacity = min(1.0, (index - start + 1) / fade_frames)
+        return stamp_caption(clean, answer, region, opacity=opacity)
+
+    count = 0
+    for count, clean in enumerate(samples, start=1):
+        pending.append(clean)
+        if len(pending) < window:
+            continue
+        first = count - window
+        if first % stride == 0 and all(frame is not None for frame in pending):
+            description = describe(first, list(pending))
+            if description != answer or first >= end:
+                start = first
+            answer, end = description, count
+        yield pop_frame(first)
+    while pending:
+        yield pop_frame(count - len(pending))
+
+
+def render_interval(path, rate, confidence, span, destination, progress, *, roi_only=False, caption_samples=None):
     cap = cv2.VideoCapture(str(path))
     try:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -139,9 +169,10 @@ def render_interval(path, rate, confidence, span, destination, progress, *, roi_
         cmd = ['ffmpeg','-nostdin','-v','error','-y','-f','rawvideo','-pix_fmt','bgr24',
                '-s',f'{width}x{PANE_H}','-r',str(rate),'-i','pipe:0','-an','-c:v','libx264',
                '-preset','veryfast','-pix_fmt','yuv420p','-movflags','+faststart',str(destination)]
-        idx = sample = first
         count = misses = 0
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+        def sampled_frames():
+            nonlocal count, misses
+            idx = sample = first
             while (stop is None or idx < stop) and cap.grab():
                 if idx == sample:
                     ok, frame = cap.retrieve()
@@ -151,18 +182,28 @@ def render_interval(path, rate, confidence, span, destination, progress, *, roi_
                     if crop is None:
                         misses += 1
                     fitted = fit_pane(canvas[:, :PANE_W], crop)
-                    if on_roi_sample is not None:
-                        on_roi_sample(count, fitted)
-                    elif roi_only:
-                        samples.append((idx / fps, crop is not None))
+                    if caption_samples is not None:
+                        yield Image.fromarray(cv2.cvtColor(fitted, cv2.COLOR_BGR2RGB)) if fitted is not None else None
                     else:
-                        fit_pane(canvas[:, PANE_W:], original)
-                    encoder.stdin.write(memoryview(canvas))
+                        if roi_only:
+                            samples.append((idx / fps, crop is not None))
+                        else:
+                            fit_pane(canvas[:, PANE_W:], original)
+                        yield canvas
                     count += 1
                     sample = first + math.floor(count * fps / rate + 1e-9)
                     progress(min(sample-first, stop-first)/(stop-first) if stop is not None else None,
                              desc=f'Processed {count} sampled frames')
                 idx += 1
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
+            if caption_samples is None:
+                for frame in sampled_frames():
+                    encoder.stdin.write(memoryview(frame))
+            else:
+                for rendered in caption_samples(sampled_frames()):
+                    bgr = cv2.cvtColor(np.asarray(rendered), cv2.COLOR_RGB2BGR) if rendered is not None else None
+                    fit_pane(canvas, bgr)
+                    encoder.stdin.write(memoryview(canvas))
         if not count or encoder.returncode:
             raise gr.Error('Could not render this interval.')
         return f'{count} samples at {rate:g} FPS; {misses} without a unique anchor pair.', samples
@@ -216,7 +257,7 @@ def build_app():
             gr.Markdown('Only full windows are processed. Timestamps refer to the first and last samples in the original video.')
             caption_box = gr.Textbox(label='Caption region (x_center y_center width height)',
                                      value=DEFAULT_CAPTION_REGION, visible=False,
-                                     info='Relative to the merged ROI. Text appears only on the last sample of each valid window.')
+                                     info='Text is bottom-centered in this region of the merged ROI. Captions fade in at the start of each valid window; a newer caption replaces the previous one.')
         mode.change(lambda choice: (gr.update(visible=choice != SHOW), gr.update(visible=choice == CAPTION)),
                     mode, [broadcast_options, caption_box], queue=False)
         run = gr.Button('Execute', variant='primary')
@@ -281,28 +322,23 @@ def build_app():
             with tempfile.TemporaryDirectory() as tmp:
                 if captioning:
                     dest = Path(tmp) / 'captioned-roi.mp4'
-                    clean_frames = deque(maxlen=window)
                     stamped = 0
 
-                    def caption_sample(i, fitted):
+                    def describe(first, clean_frames):
                         nonlocal stamped
-                        # RGB conversion owns its pixels, so drawing on the output pane
-                        # cannot alter an earlier sample in the next overlapping window.
-                        clean = Image.fromarray(cv2.cvtColor(fitted, cv2.COLOR_BGR2RGB)) if fitted is not None else None
-                        clean_frames.append(clean)
-                        first = i + 1 - window
-                        if first < 0 or first % stride or any(f is None for f in clean_frames):
-                            return
                         runner = narrator(gpus, progress)
-                        progress(None, desc=f'Captioning samples {first}–{i}…')
-                        answer = runner.ask_frames(prompt, list(clean_frames), max_new_tokens=tokens)
-                        fitted[:] = cv2.cvtColor(np.asarray(stamp_caption(clean, answer, region)), cv2.COLOR_RGB2BGR)
+                        progress(None, desc=f'Captioning samples {first}–{first + window - 1}…')
+                        answer = runner.ask_frames(prompt, clean_frames, max_new_tokens=tokens)
                         stamped += 1
+                        return answer
+
+                    def caption_samples(frames):
+                        return caption_windows(frames, window, stride, describe, region)
 
                     message, _ = render_interval(path, target, confidence, span, dest, progress,
-                                                 roi_only=True, on_roi_sample=caption_sample)
+                                                 roi_only=True, caption_samples=caption_samples)
                     clip = video.move_resource_to_block_cache(str(dest))
-                    yield hide, hide, gr.update(value=clip, visible=True, label='Captioned merged ROI'), hide, hide, hide, f'{message} Captioned {stamped} frames.'
+                    yield hide, hide, gr.update(value=clip, visible=True, label='Captioned merged ROI'), hide, hide, hide, f'{message} Captioned {stamped} windows.'
                     return
                 dest = Path(tmp) / 'merged-roi.mp4'
                 message, samples = render_interval(path,target,confidence,span,dest,progress,roi_only=broadcast)
