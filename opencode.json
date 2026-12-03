@@ -23,6 +23,22 @@
           "compatibility": {
             "requireFinishReason": false
           }
+        },
+        "qwen3.8-latest": {
+          "modelID": "qwen3.8-latest",
+          "name": "Qwen 3.8 27B (llama.cpp)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          },
+          "compatibility": {
+            "requireFinishReason": false
+          }
         }
       }
     }
