@@ -1,0 +1,9 @@
+{
+  "camera": "CAM004",
+  "target": "middle lane beside the right-hand equipment island in the CAM004 image",
+  "reference_size": [960, 540],
+  "polygon_xy": [[348, 117], [447, 78], [825, 279], [739, 391]],
+  "outside_polygon_bgr": [0, 0, 0],
+  "reference_recording": "F110F01SCAM004_20261020_080000-170000.mpg",
+  "shift_start_offset_seconds": 0.08
+}
